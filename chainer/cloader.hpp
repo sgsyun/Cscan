@@ -1,11 +1,14 @@
 //
 // Create by 青杉白衣 on 2023
-// 加载/重走/分组 实现（流式版）
+// 加载/重走/分组 实现（多线程版）
 //
 
 #pragma once
 
 #include "cloader.h"
+
+#include <unordered_map>
+#include <atomic>
 
 template <class T>
 chainer::loader<T>::loader() : total_count_(0), failed_count_(0)
@@ -25,7 +28,6 @@ bool chainer::loader<T>::load_bin(const char *path)
     if (f == nullptr)
         return false;
 
-    // 先看文件大小
     struct stat st;
     if (fstat(fileno(f), &st) != 0) {
         fclose(f);
@@ -61,26 +63,20 @@ bool chainer::loader<T>::find_module_base(const char *name, int count, T &out)
     return false;
 }
 
-// 递归统计：只计数最终地址，不存路径
-// current_p: 当前走到的地址
-// level:     当前节点层级（0=叶子）
-// dat:       当前节点
+// 递归统计：只计数最终地址（线程内调用，用线程本地 map）
 template <class T>
 void chainer::loader<T>::walk_count(T current_p, int level, cprog_data<T> *dat,
-                                    std::map<T, size_t> &addr_count, size_t &failed)
+                                    std::unordered_map<T, size_t> &addr_count, size_t &failed)
 {
     if (level == 0) {
-        // current_p 就是最终指向地址
         addr_count[current_p]++;
         return;
     }
 
-    // 读 current_p 处的指针（所有子节点共用这一次读取）
     T v;
     long ret = memtool::base::readv<T>(current_p, &v);
     if (ret <= 0) {
-        // 缺页/不可读，统计失败链数
-        // 需要计算这条子树有多少条链，全部计入失败
+        // 缺页：整棵子树计入失败
         size_t subtree = 1;
         auto *d = dat;
         for (int l = level; l > 0; l--) {
@@ -101,7 +97,7 @@ void chainer::loader<T>::walk_count(T current_p, int level, cprog_data<T> *dat,
     }
 }
 
-// 重走所有链并分组
+// 重走所有链并分组（多线程）
 template <class T>
 void chainer::loader<T>::walk_and_group()
 {
@@ -109,53 +105,97 @@ void chainer::loader<T>::walk_and_group()
     total_count_ = 0;
     failed_count_ = 0;
 
-    std::map<T, size_t> addr_count;
-    size_t sym_idx = 0;
-    size_t total_syms = bin_data_.syms.size();
+    // 收集所有顶层任务：(sym指针, top数据指针, top在data中的索引)
+    struct task_t {
+        cprog_sym<T> *sym;
+        utils::varray<cprog_data<T>> *data;
+        size_t index;
+        T base;
+        bool found;
+    };
+    std::vector<task_t> tasks;
 
     for (auto &sym_integr : bin_data_.syms) {
         auto *sym = sym_integr.sym;
-
-        printf("\r重走进度: %zu/%zu 模块组...", sym_idx + 1, total_syms);
-        fflush(stdout);
-
         T base;
         bool found = find_module_base(sym->name, sym->count, base);
 
-        size_t data_count = sym_integr.data.size();
-        for (size_t di = 0; di < data_count; ++di) {
-            auto *top = &sym_integr.data[di];
+        for (size_t i = 0; i < sym_integr.data.size(); ++i) {
+            tasks.push_back({sym, &sym_integr.data, i, base, found});
+        }
+    }
 
-            if (!found) {
-                // 模块找不到，整棵子树计入失败
+    printf("共 %zu 个顶层任务，多线程重走...\n", tasks.size());
+
+    // 按块分发给线程池
+    const size_t CHUNK = 64; // 每块任务数
+    size_t total_chunks = (tasks.size() + CHUNK - 1) / CHUNK;
+    std::atomic<size_t> done_chunks{0};
+
+    // 每个线程一个本地 map，最后合并
+    std::vector<std::unordered_map<T, size_t>> local_maps(total_chunks);
+    std::vector<size_t> local_failed(total_chunks, 0);
+
+    auto process_chunk = [this, &tasks, &local_maps, &local_failed, &done_chunks, total_chunks]
+                         (size_t start, size_t end) {
+        auto &m = local_maps[start / CHUNK]; // 用块索引对应
+        size_t &f = local_failed[start / CHUNK];
+
+        for (size_t i = start; i < end; ++i) {
+            auto &t = tasks[i];
+            if (!t.found) {
                 size_t subtree = 1;
-                auto *d = top;
-                for (int l = sym->level; l > 0; l--) {
+                auto *d = &(*t.data)[t.index];
+                for (int l = t.sym->level; l > 0; l--) {
                     size_t cnt = d->end - d->start;
                     subtree *= cnt;
                     if (cnt > 0)
                         d = &bin_data_.contents[l - 1][d->start];
                 }
-                failed_count_ += subtree;
+                f += subtree;
                 continue;
             }
 
-            T p0 = base + (top->address - sym->start);
-            walk_count(p0, sym->level, top, addr_count, failed_count_);
+            auto *top = &(*t.data)[t.index];
+            T p0 = t.base + (top->address - t.sym->start);
+            walk_count(p0, t.sym->level, top, m, f);
         }
 
-        sym_idx++;
-    }
+        size_t done = ++done_chunks;
+        if (done % 10 == 0 || done == total_chunks) {
+            printf("\r重走进度: %zu/%zu 块...", done, total_chunks);
+            fflush(stdout);
+        }
+    };
 
-    printf("\n");
+    // 提交所有块到线程池
+    std::vector<std::future<void>> futures;
+    for (size_t s = 0; s < tasks.size(); s += CHUNK) {
+        size_t e = std::min(s + CHUNK, tasks.size());
+        futures.emplace_back(utils::thread_pool->pushpool(process_chunk, s, e));
+    }
+    utils::thread_pool->wait();
+
+    printf("\n合并结果...\n");
+
+    // 合并所有本地 map
+    std::unordered_map<T, size_t> merged;
+    for (auto &m : local_maps) {
+        for (auto &p : m) {
+            merged[p.first] += p.second;
+        }
+    }
+    for (auto f : local_failed) {
+        failed_count_ += f;
+    }
 
     // 统计总数
     total_count_ = failed_count_;
-    for (auto &p : addr_count)
+    for (auto &p : merged)
         total_count_ += p.second;
 
     // 按链数降序排序
-    std::vector<std::pair<T, size_t>> sorted(addr_count.begin(), addr_count.end());
+    std::vector<std::pair<T, size_t>> sorted(merged.begin(), merged.end());
     std::sort(sorted.begin(), sorted.end(),
               [](auto &a, auto &b) { return a.second > b.second; });
 
@@ -163,7 +203,6 @@ void chainer::loader<T>::walk_and_group()
         groups_.push_back({g.first, g.second, false});
     }
 
-    // 失败组排最后
     if (failed_count_ > 0) {
         groups_.push_back({0, failed_count_, true});
     }
@@ -195,7 +234,6 @@ void chainer::loader<T>::walk_export(T current_p, int level, cprog_data<T> *dat,
 {
     if (level == 0) {
         if (current_p == target_addr) {
-            // 匹配，输出这条链
             char buf[2048];
             int n = 0;
 
@@ -245,7 +283,6 @@ size_t chainer::loader<T>::export_group(int idx, const char *path)
         return 0;
     }
 
-    // 失败组无法导出（重走时读指针失败的链没有路径信息）
     if (g.failed) {
         printf("失败组无法导出（链路中有缺页/不可读的指针）\n");
         fclose(f);
@@ -255,33 +292,23 @@ size_t chainer::loader<T>::export_group(int idx, const char *path)
     printf("导出指向 0x%lX 的 %zu 条链...\n", (size_t)g.addr, g.count);
 
     size_t count = 0;
-    size_t sym_idx = 0;
-    size_t total_syms = bin_data_.syms.size();
     std::vector<cprog_data<T> *> nodes;
 
     for (auto &sym_integr : bin_data_.syms) {
         auto *sym = sym_integr.sym;
 
-        printf("\r导出进度: %zu/%zu 模块组, 已找到 %zu 条", sym_idx + 1, total_syms, count);
-        fflush(stdout);
-
         T base;
         bool found = find_module_base(sym->name, sym->count, base);
-        if (!found) {
-            sym_idx++;
+        if (!found)
             continue;
-        }
 
         for (auto &top : sym_integr.data) {
             T p0 = base + (top.address - sym->start);
             nodes.clear();
             walk_export(p0, sym->level, &top, g.addr, sym, &top, nodes, f, count);
         }
-
-        sym_idx++;
     }
 
-    printf("\n");
     fflush(f);
     fclose(f);
 
