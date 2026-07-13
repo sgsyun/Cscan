@@ -7,7 +7,7 @@
 
 #include "cformat.h"
 
-#include <map>
+#include <unordered_map>
 #include <vector>
 #include <algorithm>
 #include <future>
@@ -38,7 +38,7 @@ private:
 
     // 递归统计：只计数最终地址，不存路径
     void walk_count(T current_p, int level, cprog_data<T> *dat,
-                    std::map<T, size_t> &addr_count, size_t &failed);
+                    std::unordered_map<T, size_t> &addr_count, size_t &failed);
 
     // 递归导出：流式输出指向 target_addr 的链
     void walk_export(T current_p, int level, cprog_data<T> *dat,
