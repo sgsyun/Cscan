@@ -1,6 +1,6 @@
 //
 // Create by 青杉白衣 on 2023
-// 加载/重走/分组 实现（多线程版）
+// 加载/重走/分组 实现（批量读 + BFS 层级处理）
 //
 
 #pragma once
@@ -9,6 +9,60 @@
 
 #include <unordered_map>
 #include <atomic>
+
+// 批量读指针：用 process_vm_readv 一次读多个地址
+template <class T>
+static void batch_read_pointers(const std::vector<T> &addrs, std::vector<T> &values, std::vector<bool> &ok)
+{
+    size_t n = addrs.size();
+    values.assign(n, 0);
+    ok.assign(n, false);
+
+    const size_t BATCH = 512; // process_vm_readv 单次 iovec 数量上限安全值
+    iovec local[BATCH], remote[BATCH];
+
+    for (size_t base = 0; base < n; base += BATCH) {
+        size_t cnt = std::min(BATCH, n - base);
+
+        for (size_t i = 0; i < cnt; i++) {
+            local[i].iov_base = &values[base + i];
+            local[i].iov_len = sizeof(T);
+            remote[i].iov_base = reinterpret_cast<void *>(addrs[base + i]);
+            remote[i].iov_len = sizeof(T);
+        }
+
+        long ret = syscall(SYS_process_vm_readv, memtool::base::target_pid,
+                           local, cnt, remote, cnt, 0);
+
+        if (ret == (long)(cnt * sizeof(T))) {
+            // 全部成功
+            for (size_t i = 0; i < cnt; i++)
+                ok[base + i] = true;
+        } else {
+            // 部分或全部失败，逐个重试
+            for (size_t i = 0; i < cnt; i++) {
+                long r = memtool::base::readv<T>(addrs[base + i], &values[base + i]);
+                ok[base + i] = (r > 0);
+            }
+        }
+    }
+}
+
+// 计算从某节点开始的子树链数
+template <class T>
+static size_t subtree_chain_count(const std::vector<utils::varray<chainer::cprog_data<T>>> &contents,
+                                  chainer::cprog_data<T> *dat, int level)
+{
+    size_t subtree = 1;
+    auto *d = dat;
+    for (int l = level; l > 0; l--) {
+        size_t cnt = d->end - d->start;
+        subtree *= cnt;
+        if (cnt > 0)
+            d = &contents[l - 1][d->start];
+    }
+    return subtree;
+}
 
 template <class T>
 chainer::loader<T>::loader() : total_count_(0), failed_count_(0)
@@ -24,7 +78,7 @@ chainer::loader<T>::~loader()
 template <class T>
 bool chainer::loader<T>::load_bin(const char *path)
 {
-    FILE *f = fopen(path, "rb+"); // 必须 rb+：parse_cprog_bin_data 内部用 PROT_WRITE mmap
+    FILE *f = fopen(path, "rb+");
     if (f == nullptr)
         return false;
 
@@ -50,7 +104,6 @@ bool chainer::loader<T>::load_bin(const char *path)
     return true;
 }
 
-// 在当前进程的 vm_static_list 里查找匹配 name + count 的模块基址
 template <class T>
 bool chainer::loader<T>::find_module_base(const char *name, int count, T &out)
 {
@@ -63,41 +116,14 @@ bool chainer::loader<T>::find_module_base(const char *name, int count, T &out)
     return false;
 }
 
-// 递归统计：只计数最终地址（线程内调用，用线程本地 map）
+// BFS 层级处理：每层收集所有地址 → 去重 → 批量读 → 构建下一层
 template <class T>
-void chainer::loader<T>::walk_count(T current_p, int level, cprog_data<T> *dat,
-                                    std::unordered_map<T, size_t> &addr_count, size_t &failed)
+void chainer::loader<T>::walk_count(T, int, cprog_data<T> *,
+                                    std::unordered_map<T, size_t> &, size_t &)
 {
-    if (level == 0) {
-        addr_count[current_p]++;
-        return;
-    }
-
-    T v;
-    long ret = memtool::base::readv<T>(current_p, &v);
-    if (ret <= 0) {
-        // 缺页：整棵子树计入失败
-        size_t subtree = 1;
-        auto *d = dat;
-        for (int l = level; l > 0; l--) {
-            size_t cnt = d->end - d->start;
-            subtree *= cnt;
-            if (cnt > 0)
-                d = &bin_data_.contents[l - 1][d->start];
-        }
-        failed += subtree;
-        return;
-    }
-
-    auto &contents = bin_data_.contents;
-    for (uint32_t i = dat->start; i < dat->end; ++i) {
-        auto *child = &contents[level - 1][i];
-        T offset = child->address - dat->value;
-        walk_count(v + offset, level - 1, child, addr_count, failed);
-    }
+    // 不再使用，保留空实现
 }
 
-// 重走所有链并分组（多线程）
 template <class T>
 void chainer::loader<T>::walk_and_group()
 {
@@ -105,15 +131,15 @@ void chainer::loader<T>::walk_and_group()
     total_count_ = 0;
     failed_count_ = 0;
 
-    // 收集所有顶层任务：(sym指针, top数据指针, top在data中的索引)
-    struct task_t {
-        cprog_sym<T> *sym;
-        utils::varray<cprog_data<T>> *data;
-        size_t index;
-        T base;
-        bool found;
-    };
-    std::vector<task_t> tasks;
+    auto &contents = bin_data_.contents;
+    int max_level = contents.size();
+
+    // frontier: map<当前地址, vector<(节点指针, 权重)>>
+    // 同一地址只读一次，但可能对应多个来自不同父链的节点
+    using frontier_t = std::unordered_map<T, std::vector<std::pair<cprog_data<T> *, size_t>>>;
+
+    // 层 0：收集所有起始地址
+    frontier_t frontier;
 
     for (auto &sym_integr : bin_data_.syms) {
         auto *sym = sym_integr.sym;
@@ -121,94 +147,97 @@ void chainer::loader<T>::walk_and_group()
         bool found = find_module_base(sym->name, sym->count, base);
 
         for (size_t i = 0; i < sym_integr.data.size(); ++i) {
-            tasks.push_back({sym, &sym_integr.data, i, base, found});
-        }
-    }
+            auto *top = &sym_integr.data[i];
 
-    printf("共 %zu 个顶层任务，多线程重走...\n", tasks.size());
-
-    // 按块分发给线程池
-    const size_t CHUNK = 64; // 每块任务数
-    size_t total_chunks = (tasks.size() + CHUNK - 1) / CHUNK;
-    std::atomic<size_t> done_chunks{0};
-
-    // 每个线程一个本地 map，最后合并
-    std::vector<std::unordered_map<T, size_t>> local_maps(total_chunks);
-    std::vector<size_t> local_failed(total_chunks, 0);
-
-    auto process_chunk = [this, &tasks, &local_maps, &local_failed, &done_chunks, total_chunks]
-                         (size_t start, size_t end) {
-        auto &m = local_maps[start / CHUNK]; // 用块索引对应
-        size_t &f = local_failed[start / CHUNK];
-
-        for (size_t i = start; i < end; ++i) {
-            auto &t = tasks[i];
-            if (!t.found) {
-                size_t subtree = 1;
-                auto *d = &(*t.data)[t.index];
-                for (int l = t.sym->level; l > 0; l--) {
-                    size_t cnt = d->end - d->start;
-                    subtree *= cnt;
-                    if (cnt > 0)
-                        d = &bin_data_.contents[l - 1][d->start];
-                }
-                f += subtree;
+            if (!found) {
+                failed_count_ += subtree_chain_count(contents, top, sym->level);
                 continue;
             }
 
-            auto *top = &(*t.data)[t.index];
-            T p0 = t.base + (top->address - t.sym->start);
-            walk_count(p0, t.sym->level, top, m, f);
-        }
-
-        size_t done = ++done_chunks;
-        if (done % 10 == 0 || done == total_chunks) {
-            printf("\r重走进度: %zu/%zu 块...", done, total_chunks);
-            fflush(stdout);
-        }
-    };
-
-    // 提交所有块到线程池
-    std::vector<std::future<void>> futures;
-    for (size_t s = 0; s < tasks.size(); s += CHUNK) {
-        size_t e = std::min(s + CHUNK, tasks.size());
-        futures.emplace_back(utils::thread_pool->pushpool(process_chunk, s, e));
-    }
-    utils::thread_pool->wait();
-
-    printf("\n合并结果...\n");
-
-    // 合并所有本地 map
-    std::unordered_map<T, size_t> merged;
-    for (auto &m : local_maps) {
-        for (auto &p : m) {
-            merged[p.first] += p.second;
+            T p0 = base + (top->address - sym->start);
+            frontier[p0].push_back({top, 1});
         }
     }
-    for (auto f : local_failed) {
-        failed_count_ += f;
+
+    printf("起始地址数: %zu (去重后)\n", frontier.size());
+
+    // 逐层处理：level 从 max_level 到 1
+    for (int level = max_level; level > 0; level--) {
+        // 收集所有需要读的地址（已去重）
+        std::vector<T> addrs;
+        addrs.reserve(frontier.size());
+        for (auto &kv : frontier)
+            addrs.push_back(kv.first);
+
+        printf("\r层 %d: %zu 个不同地址, 批量读取...", level, addrs.size());
+        fflush(stdout);
+
+        // 批量读
+        std::vector<T> values;
+        std::vector<bool> ok;
+        batch_read_pointers(addrs, values, ok);
+
+        // 构建下一层
+        frontier_t next;
+        next.reserve(frontier.size() * 4); // 预估扩展
+
+        for (size_t i = 0; i < addrs.size(); i++) {
+            T addr = addrs[i];
+
+            if (!ok[i]) {
+                // 该地址不可读，所有经过此地址的链失败
+                for (auto &p : frontier[addr]) {
+                    failed_count_ += subtree_chain_count(contents, p.first, level) * p.second;
+                }
+                continue;
+            }
+
+            T v = values[i];
+            for (auto &p : frontier[addr]) {
+                auto *dat = p.first;
+                size_t weight = p.second;
+
+                for (uint32_t j = dat->start; j < dat->end; j++) {
+                    auto *child = &contents[level - 1][j];
+                    T offset = child->address - dat->value;
+                    T p_next = v + offset;
+                    next[p_next].push_back({child, weight});
+                }
+            }
+        }
+
+        frontier = std::move(next);
+    }
+
+    printf("\r%-40s\n", "完成");
+    fflush(stdout);
+
+    // 最后一层 (level 0)：frontier 里的地址就是最终地址
+    std::unordered_map<T, size_t> result;
+    for (auto &kv : frontier) {
+        size_t total_weight = 0;
+        for (auto &p : kv.second)
+            total_weight += p.second;
+        result[kv.first] += total_weight;
     }
 
     // 统计总数
     total_count_ = failed_count_;
-    for (auto &p : merged)
+    for (auto &p : result)
         total_count_ += p.second;
 
     // 按链数降序排序
-    std::vector<std::pair<T, size_t>> sorted(merged.begin(), merged.end());
+    std::vector<std::pair<T, size_t>> sorted(result.begin(), result.end());
     std::sort(sorted.begin(), sorted.end(),
               [](auto &a, auto &b) { return a.second > b.second; });
 
-    for (auto &g : sorted) {
+    for (auto &g : sorted)
         groups_.push_back({g.first, g.second, false});
-    }
 
-    if (failed_count_ > 0) {
+    if (failed_count_ > 0)
         groups_.push_back({0, failed_count_, true});
-    }
 }
 
-// 列出分组
 template <class T>
 void chainer::loader<T>::list_groups()
 {
@@ -226,7 +255,7 @@ void chainer::loader<T>::list_groups()
     printf("\n");
 }
 
-// 递归导出：流式输出指向 target_addr 的链
+// 递归导出
 template <class T>
 void chainer::loader<T>::walk_export(T current_p, int level, cprog_data<T> *dat,
                                      T target_addr, cprog_sym<T> *sym, cprog_data<T> *top,
@@ -268,7 +297,6 @@ void chainer::loader<T>::walk_export(T current_p, int level, cprog_data<T> *dat,
     }
 }
 
-// 导出选中组
 template <class T>
 size_t chainer::loader<T>::export_group(int idx, const char *path)
 {
@@ -284,7 +312,7 @@ size_t chainer::loader<T>::export_group(int idx, const char *path)
     }
 
     if (g.failed) {
-        printf("失败组无法导出（链路中有缺页/不可读的指针）\n");
+        printf("失败组无法导出\n");
         fclose(f);
         return 0;
     }
