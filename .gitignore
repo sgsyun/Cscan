@@ -1,0 +1,29 @@
+# 编译产物
+build/
+*.o
+*.obj
+*.so
+*.a
+*.out
+
+# 可执行文件
+scan
+*.exe
+
+# IDE/编辑器
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# 系统
+.DS_Store
+Thumbs.db
+
+# 调试输出文件
+chain.bin
+export.txt
+all_groups.txt
+1
+2
