@@ -178,24 +178,18 @@ static int load_and_pick()
             break;
 
         if (input == "a" || input == "A") {
-            std::string out_path = get_line("导出所有组到文件（默认 all_groups.txt）: ");
-            if (out_path.empty())
-                out_path = "all_groups.txt";
-
-            FILE *f = fopen(out_path.c_str(), "w");
-            if (f == nullptr) {
-                printf("无法创建 %s\n", out_path.c_str());
-                continue;
-            }
+            // 逐组导出到单独文件（组数通常很少，每组一个文件）
+            std::string out_dir = get_line("导出目录前缀（默认 group_）: ");
+            if (out_dir.empty())
+                out_dir = "group_";
 
             size_t total = 0;
             for (size_t i = 0; i < ld.group_count(); ++i) {
-                fprintf(f, "# ===== 组 [%zu] =====\n", i);
-                total += ld.export_group((int)i, f);
-                fprintf(f, "\n");
+                std::string fp = out_dir + std::to_string(i) + ".txt";
+                printf("导出组 [%zu] -> %s\n", i, fp.c_str());
+                total += ld.export_group((int)i, fp.c_str());
             }
-            fclose(f);
-            printf("已导出全部 %zu 条链到 %s\n", total, out_path.c_str());
+            printf("总计导出 %zu 条链\n", total);
             continue;
         }
 

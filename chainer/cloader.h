@@ -1,6 +1,6 @@
 //
 // Create by 青杉白衣 on 2023
-// 加载/重走/分组 模块
+// 加载/重走/分组 模块（流式版，不展开所有链到内存）
 //
 
 #pragma once
@@ -14,14 +14,12 @@
 namespace chainer
 {
 
-// 一条完整的链路径（从顶层模块到叶子）
+// 分组信息（只存计数，不存路径）
 template <class T>
-struct chain_path {
-    cprog_sym<T> *sym;                   // 所属模块信息
-    cprog_data<T> *top;                  // 顶层节点（level=sym->level）
-    std::vector<cprog_data<T> *> nodes;  // 中间节点（level=sym->level-1 .. 0），nodes.back() 是叶子
-    T final_addr;                        // 重走后的最终指向地址
-    bool ok;                             // 重走是否成功（读指针失败则 false）
+struct group_info {
+    T addr;          // 最终指向地址（失败组为 0）
+    size_t count;    // 组内链数
+    bool failed;     // 是否为失败组
 };
 
 template <class T>
@@ -30,22 +28,24 @@ class loader : public ::chainer::format<T>
 private:
     cprog_chain_info<T> bin_data_;
 
-    std::vector<chain_path<T>> paths_;            // 所有链
-    std::vector<std::vector<size_t>> groups_;     // 按最终地址分组的 path 索引
-    std::vector<T> group_addrs_;                  // 每组对应的最终地址
-    std::vector<bool> group_failed_;              // 该组是否为失败组
+    // 分组结果（按链数降序，失败组排最后）
+    std::vector<group_info<T>> groups_;
+    size_t total_count_;     // 总链数
+    size_t failed_count_;    // 失败链数
 
     bool find_module_base(const char *name, int count, T &out);
 
-    void walk_top();
+    // 递归统计：只计数最终地址，不存路径
+    void walk_count(T current_p, int level, cprog_data<T> *dat,
+                    std::map<T, size_t> &addr_count, size_t &failed);
 
-    void walk_recursive(T current_p, int level, cprog_data<T> *dat,
-                        cprog_sym<T> *sym, cprog_data<T> *top,
-                        std::vector<cprog_data<T> *> &nodes);
+    // 递归导出：流式输出指向 target_addr 的链
+    void walk_export(T current_p, int level, cprog_data<T> *dat,
+                     T target_addr, cprog_sym<T> *sym, cprog_data<T> *top,
+                     std::vector<cprog_data<T> *> &nodes, FILE *out, size_t &count);
 
 public:
     loader();
-
     ~loader();
 
     // 加载 .bin 文件
@@ -54,15 +54,14 @@ public:
     // 重走所有链并按最终地址分组（需先 get_target_mem）
     void walk_and_group();
 
-    // 列出分组（按链数降序，失败组排最后）
+    // 列出分组
     void list_groups();
 
-    // 导出选中组到文件
-    size_t export_group(int idx, FILE *out);
+    // 导出选中组到文件（重新遍历，流式写入）
     size_t export_group(int idx, const char *path);
 
     size_t group_count() const { return groups_.size(); }
-    size_t total_paths() const { return paths_.size(); }
+    size_t total_paths() const { return total_count_; }
 };
 
 } // namespace chainer
