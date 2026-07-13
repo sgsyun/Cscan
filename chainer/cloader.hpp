@@ -50,7 +50,7 @@ static void batch_read_pointers(const std::vector<T> &addrs, std::vector<T> &val
 
 // 计算从某节点开始的子树链数
 template <class T>
-static size_t subtree_chain_count(const std::vector<utils::varray<chainer::cprog_data<T>>> &contents,
+static size_t subtree_chain_count(std::vector<utils::varray<chainer::cprog_data<T>>> &contents,
                                   chainer::cprog_data<T> *dat, int level)
 {
     size_t subtree = 1;
