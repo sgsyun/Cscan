@@ -21,14 +21,31 @@ chainer::loader<T>::~loader()
 template <class T>
 bool chainer::loader<T>::load_bin(const char *path)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f = fopen(path, "rb+"); // 必须 rb+：parse_cprog_bin_data 内部用 PROT_WRITE mmap
     if (f == nullptr)
         return false;
+
+    // 先看文件大小
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0) {
+        fclose(f);
+        return false;
+    }
+    printf("文件大小: %ld 字节 (%.1f MB)\n", (long)st.st_size, st.st_size / 1048576.0);
 
     bin_data_ = this->parse_cprog_bin_data(f);
     fclose(f);
 
-    return bin_data_.addr != nullptr && bin_data_.size > 0;
+    if (bin_data_.addr == nullptr || bin_data_.addr == MAP_FAILED || bin_data_.size == 0) {
+        printf("mmap 失败或文件为空\n");
+        bin_data_.addr = nullptr;
+        bin_data_.size = 0;
+        return false;
+    }
+
+    printf("加载成功: %zu 个模块组, %d 层\n",
+           bin_data_.syms.size(), (int)bin_data_.contents.size());
+    return true;
 }
 
 // 在当前进程的 vm_static_list 里查找匹配 name + count 的模块基址
