@@ -170,15 +170,70 @@ static int load_and_pick()
 
     // 提示：链数最多的组通常就是正确链
     printf("提示：链数最多的组通常就是正确链（指向当前目标地址）\n");
-    printf("输入组序号导出该组全部链，输入 a 导出所有组，输入 q 返回主菜单\n");
+    printf("命令：\n");
+    printf("  [序号]  导出该组为可读文本\n");
+    printf("  f       按地址过滤并保存（可选二进制/可读）\n");
+    printf("  a       导出所有组（各一个文本文件）\n");
+    printf("  q       返回主菜单\n");
 
     while (true) {
         std::string input = get_line("> ");
         if (input == "q" || input == "Q" || input.empty())
             break;
 
+        if (input == "f" || input == "F") {
+            // 按地址过滤
+            std::string addr_str = get_line("输入要过滤的目标地址（十六进制）: ");
+            if (addr_str.empty()) {
+                printf("已取消\n");
+                continue;
+            }
+            size_t target = parse_hex(addr_str, 0);
+            if (target == 0) {
+                printf("无效地址\n");
+                continue;
+            }
+
+            size_t cnt = ld.count_chains_for(target);
+            printf("找到 %zu 条指向 0x%lX 的链\n", cnt, target);
+
+            if (cnt == 0) {
+                printf("没有匹配的链，请检查地址是否在分组列表中\n");
+                continue;
+            }
+
+            // 找到对应组序号
+            int group_idx = -1;
+            for (size_t i = 0; i < ld.group_count(); ++i) {
+                if (ld.group_addr(i) == target) {
+                    group_idx = (int)i;
+                    break;
+                }
+            }
+
+            printf("保存格式：\n");
+            printf("  [1] 可读文本（.txt）\n");
+            printf("  [2] 二进制（.bin）\n");
+            std::string fmt = get_line("选择格式（默认 1）: ");
+            if (fmt.empty())
+                fmt = "1";
+
+            std::string out_path = get_line("输出文件名: ");
+            if (out_path.empty()) {
+                out_path = (fmt == "2") ? "filtered.bin" : "filtered.txt";
+            }
+
+            if (fmt == "2") {
+                size_t n = ld.export_group_binary(group_idx, out_path.c_str());
+                printf("已保存 %zu 条链（二进制）到 %s\n", n, out_path.c_str());
+            } else {
+                size_t n = ld.export_group(group_idx, out_path.c_str());
+                printf("已保存 %zu 条链（可读文本）到 %s\n", n, out_path.c_str());
+            }
+            continue;
+        }
+
         if (input == "a" || input == "A") {
-            // 逐组导出到单独文件（组数通常很少，每组一个文件）
             std::string out_dir = get_line("导出目录前缀（默认 group_）: ");
             if (out_dir.empty())
                 out_dir = "group_";

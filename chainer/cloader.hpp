@@ -343,3 +343,114 @@ size_t chainer::loader<T>::export_group(int idx, const char *path)
     printf("已导出 %zu 条链到 %s\n", count, path);
     return count;
 }
+
+// 递归导出二进制格式
+template <class T>
+void chainer::loader<T>::walk_export_binary(T current_p, int level, cprog_data<T> *dat,
+                                            T target_addr, cprog_sym<T> *sym, cprog_data<T> *top,
+                                            std::vector<T> &offsets, FILE *out, size_t &count)
+{
+    if (level == 0) {
+        if (current_p == target_addr) {
+            // 写模块信息
+            fwrite(sym->name, 128, 1, out);
+            fwrite(&sym->count, sizeof(int), 1, out);
+            fwrite(&sym->level, sizeof(int), 1, out);
+
+            // 写顶层偏移
+            T base_offset = top->address - sym->start;
+            fwrite(&base_offset, sizeof(T), 1, out);
+
+            // 写每层偏移
+            for (auto off : offsets)
+                fwrite(&off, sizeof(T), 1, out);
+
+            ++count;
+        }
+        return;
+    }
+
+    T v;
+    long ret = memtool::base::readv<T>(current_p, &v);
+    if (ret <= 0)
+        return;
+
+    auto &contents = bin_data_.contents;
+    for (uint32_t i = dat->start; i < dat->end; ++i) {
+        auto *child = &contents[level - 1][i];
+        T offset = child->address - dat->value;
+        offsets.push_back(offset);
+        walk_export_binary(v + offset, level - 1, child, target_addr, sym, top, offsets, out, count);
+        offsets.pop_back();
+    }
+}
+
+// 导出选中组为二进制文件
+template <class T>
+size_t chainer::loader<T>::export_group_binary(int idx, const char *path)
+{
+    if (idx < 0 || (size_t)idx >= groups_.size())
+        return 0;
+
+    auto &g = groups_[idx];
+
+    FILE *f = fopen(path, "wb");
+    if (f == nullptr) {
+        printf("无法创建文件 %s\n", path);
+        return 0;
+    }
+
+    if (g.failed) {
+        printf("失败组无法导出\n");
+        fclose(f);
+        return 0;
+    }
+
+    // 写文件头
+    uint32_t magic = 0x46544C43; // "CLTF"
+    uint32_t version = 1;
+    uint64_t chain_count = g.count;
+    uint32_t ptr_size = sizeof(T);
+
+    fwrite(&magic, sizeof(magic), 1, f);
+    fwrite(&version, sizeof(version), 1, f);
+    fwrite(&chain_count, sizeof(chain_count), 1, f);
+    fwrite(&ptr_size, sizeof(ptr_size), 1, f);
+
+    printf("导出指向 0x%lX 的 %zu 条链（二进制）...\n", (size_t)g.addr, g.count);
+
+    size_t count = 0;
+    std::vector<T> offsets;
+
+    for (auto &sym_integr : bin_data_.syms) {
+        auto *sym = sym_integr.sym;
+
+        T base;
+        bool found = find_module_base(sym->name, sym->count, base);
+        if (!found)
+            continue;
+
+        for (auto &top : sym_integr.data) {
+            T p0 = base + (top.address - sym->start);
+            offsets.clear();
+            walk_export_binary(p0, sym->level, &top, g.addr, sym, &top, offsets, f, count);
+        }
+    }
+
+    fflush(f);
+    fclose(f);
+
+    printf("已导出 %zu 条链到 %s\n", count, path);
+    return count;
+}
+
+// 统计指向某地址的链数
+template <class T>
+size_t chainer::loader<T>::count_chains_for(T target_addr)
+{
+    for (auto &g : groups_) {
+        if (!g.failed && g.addr == target_addr)
+            return g.count;
+    }
+    return 0;
+}
